@@ -1,5 +1,10 @@
 #include "touch_controls.h"
+#include "touch_geometry.h"
+#include <atomic>
 #include "installer_wizard.h"
+#include <vector>
+#include <mutex>
+#include <iterator>
 #include "imgui_utils.h"
 #include <gpu/imgui/imgui_snapshot.h>
 #include <hid/hid.h>
@@ -153,11 +158,23 @@ static std::vector<TouchCapture> g_captures;
 static double g_buttonPressTimes[CONTROL_COUNT];
 static ImVec2 g_lookVector;
 static double g_lookTime = -1.0;
-static ImVec2 g_windowSize{ 1.0f, 1.0f };
+static ImVec2 g_windowSize{};
+static bool g_geometryReady = false; // Protected by g_mutex.
+static bool g_suspended = false;
 static std::atomic<bool> g_hiddenByController;
 static std::atomic<bool> g_isEditing;
 static int g_selectedControl = -1;
 static ImFont* g_font;
+
+// Do not carry pressed buttons, joystick deflection or swipe impulses through
+// an orientation change or application interruption.
+static void ResetInputLocked()
+{
+    g_captures.clear();
+    std::fill(std::begin(g_buttonPressTimes), std::end(g_buttonPressTimes), -1.0);
+    g_lookVector = {};
+    g_lookTime = -1.0;
+}
 
 static double GetTime()
 {
@@ -454,7 +471,7 @@ static void ApplyEditorAction(EditorAction action)
             Config::Save();
             g_isEditing = false;
             g_selectedControl = -1;
-            g_captures.clear();
+            ResetInputLocked();
             break;
         }
     }
@@ -534,31 +551,79 @@ static void OnGameplayFingerDown(TouchCapture& capture, ImVec2 point)
     }
 }
 
-// Call with g_mutex held.
-static void UpdateWindowSize()
+// Call with g_mutex held, and only from Draw. SDL can report portrait
+// dimensions after the app switcher while the render surface is landscape.
+static bool UpdateRenderGeometry(float renderWidth, float renderHeight)
 {
     int windowWidth = 0;
     int windowHeight = 0;
     SDL_GetWindowSize(GameWindow::s_pWindow, &windowWidth, &windowHeight);
+    const auto size = TouchGeometry::LandscapeSize(windowWidth, windowHeight,
+                                                   renderWidth, renderHeight,
+                                                   g_windowSize.x);
+    if (!size.Valid())
+    {
+        g_geometryReady = false;
+        ResetInputLocked();
+        return false;
+    }
 
-    if (windowWidth > 0 && windowHeight > 0)
-        g_windowSize = { float(windowWidth), float(windowHeight) };
+    if (!g_geometryReady || std::abs(g_windowSize.x - size.width) > 0.01f ||
+        std::abs(g_windowSize.y - size.height) > 0.01f)
+    {
+        g_windowSize = { size.width, size.height };
+        ResetInputLocked();
+    }
+    g_geometryReady = true;
+    return true;
 }
 
 static int TouchControls_OnSDLEvent(void*, SDL_Event* event)
 {
-    if (event->type != SDL_FINGERDOWN && event->type != SDL_FINGERMOTION && event->type != SDL_FINGERUP)
-        return 0;
+    switch (event->type)
+    {
+        case SDL_APP_WILLENTERBACKGROUND:
+        case SDL_APP_DIDENTERBACKGROUND:
+        case SDL_APP_WILLENTERFOREGROUND:
+        case SDL_APP_DIDENTERFOREGROUND:
+        {
+            std::lock_guard lock(g_mutex);
+            g_suspended = event->type == SDL_APP_WILLENTERBACKGROUND ||
+                          event->type == SDL_APP_DIDENTERBACKGROUND;
+            g_geometryReady = false;
+            ResetInputLocked();
+            return 0;
+        }
+        case SDL_WINDOWEVENT:
+        {
+            if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+                event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                event->window.event == SDL_WINDOWEVENT_RESIZED)
+            {
+                std::lock_guard lock(g_mutex);
+                g_geometryReady = false;
+                ResetInputLocked();
+            }
+            return 0;
+        }
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP:
+            break;
+        default:
+            return 0;
+    }
 
     std::lock_guard lock(g_mutex);
 
-    if (!IsEnabled())
+    if (!IsEnabled() || g_suspended || !g_geometryReady)
     {
-        g_captures.clear();
+        ResetInputLocked();
         return 0;
     }
-
-    UpdateWindowSize();
+    // Use the last valid render geometry; never overwrite it with stale
+    // portrait SDL window dimensions while handling a normalized touch.
 
     ImVec2 point = { event->tfinger.x * g_windowSize.x, event->tfinger.y * g_windowSize.y };
     auto capture = std::find_if(g_captures.begin(), g_captures.end(), [&](const TouchCapture& c) { return c.fingerId == event->tfinger.fingerId; });
@@ -644,6 +709,7 @@ void TouchControls::Init()
     {
         std::lock_guard lock(g_mutex);
         LoadLayout();
+        ResetInputLocked();
     }
 
     TouchHaptics::Init();
@@ -665,17 +731,16 @@ void TouchControls::OnPhysicalControllerInput()
         return;
 
     g_hiddenByController = true;
-    g_captures.clear();
-    g_lookTime = -1.0;
+    ResetInputLocked();
 }
 
 void TouchControls::Apply(XAMINPUT_GAMEPAD& pad)
 {
-    // No game input while the layout is being edited.
-    if (!IsActive() || g_isEditing)
-        return;
-
     std::lock_guard lock(g_mutex);
+
+    // Do not process game input until a valid landscape frame arrives.
+    if (!IsActive() || g_isEditing || g_suspended || !g_geometryReady)
+        return;
 
     double time = GetTime();
     uint16_t buttons = 0;
@@ -722,7 +787,7 @@ void TouchControls::Apply(XAMINPUT_GAMEPAD& pad)
     // Keep quick taps pressed for long enough that the game sees them even at low frame rates.
     for (size_t i = 0; i < CONTROL_COUNT; i++)
     {
-        if (g_controls[i].kind == TouchControlKind::Button && (time - g_buttonPressTimes[i]) < BUTTON_TAP_HOLD_SECONDS)
+        if (g_controls[i].kind == TouchControlKind::Button && g_buttonPressTimes[i] >= 0.0 && (time - g_buttonPressTimes[i]) < BUTTON_TAP_HOLD_SECONDS)
         {
             buttons |= g_controls[i].buttons;
             leftTrigger = std::max(leftTrigger, g_controls[i].leftTrigger);
@@ -754,14 +819,18 @@ void TouchControls::Apply(XAMINPUT_GAMEPAD& pad)
 
 void TouchControls::Draw(float swapChainWidth, float swapChainHeight, float viewportOffsetX, float viewportOffsetY)
 {
-    if (!IsActive())
-        return;
-
     std::lock_guard lock(g_mutex);
+    if (!IsEnabled() || g_suspended)
+    {
+        g_geometryReady = false;
+        ResetInputLocked();
+        return;
+    }
 
-    // Don't wait for the first touch to learn the window size. Until then, the controls would be scaled
-    // for a 1x1 window, and their outlines would be thousands of pixels thick, covering the game in white.
-    UpdateWindowSize();
+    // Refresh render geometry even if a physical controller hides the overlay,
+    // so touching the screen can restore it. A portrait frame is not drawable.
+    if (!UpdateRenderGeometry(swapChainWidth, swapChainHeight) || g_hiddenByController)
+        return;
 
     auto drawList = ImGui::GetBackgroundDrawList();
     float scale = swapChainWidth / g_windowSize.x;
